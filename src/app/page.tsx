@@ -1,69 +1,105 @@
-import Image from "next/image";
+import { revalidatePath } from "next/cache";
+import { userClient } from "@/lib/supabase";
+import { hasPaidAccess } from "@/lib/billing";
+import { BillingButton, SignIn } from "@/components/client";
 
-export default function Home() {
-  return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
+export const instant = false; // per-user dashboard, always rendered on request
+
+const FREE_PROJECT_LIMIT = 3;
+
+async function createOrg(formData: FormData) {
+  "use server";
+  const supabase = await userClient();
+  await supabase.rpc("create_org", { org_name: String(formData.get("name") ?? "").slice(0, 80) });
+  revalidatePath("/");
+}
+
+async function addProject(formData: FormData) {
+  "use server";
+  const supabase = await userClient();
+  const orgId = String(formData.get("orgId"));
+  // The plan limit is checked on the server; RLS still decides which org the user may write to.
+  const [{ count }, { data: sub }] = await Promise.all([
+    supabase.from("projects").select("id", { count: "exact", head: true }).eq("org_id", orgId),
+    supabase.from("subscriptions").select("status").eq("org_id", orgId).maybeSingle(),
+  ]);
+  if (!hasPaidAccess(sub?.status) && (count ?? 0) >= FREE_PROJECT_LIMIT) return;
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  await supabase.from("projects").insert({ org_id: orgId, name: String(formData.get("name") ?? "").slice(0, 120), created_by: user?.id });
+  revalidatePath("/");
+}
+
+export default async function Home() {
+  const supabase = await userClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return (
+      <main className="max-w-xl mx-auto p-8 space-y-4">
+        <h1 className="text-3xl font-bold">Team projects (sample SaaS)</h1>
+        <p className="text-gray-600">Next.js + Supabase + Stripe subscriptions. Every query runs as the signed-in user through row level security.</p>
+        <SignIn />
       </main>
-    </div>
+    );
+  }
+
+  const { data: orgs } = await supabase
+    .from("memberships")
+    .select("role, orgs(id, name, subscriptions(status, current_period_end, cancel_at_period_end), projects(id, name))")
+    .eq("user_id", user.id);
+
+  return (
+    <main className="max-w-3xl mx-auto p-8 space-y-6">
+      <h1 className="text-2xl font-bold">Your organisations</h1>
+      <form action={createOrg} className="flex gap-2">
+        <input name="name" required className="border rounded px-3 py-2 flex-1" placeholder="New organisation name" />
+        <button className="bg-black text-white rounded px-4 py-2">Create</button>
+      </form>
+
+      {(orgs ?? []).map((m) => {
+        const org = m.orgs as unknown as {
+          id: string;
+          name: string;
+          subscriptions: { status: string; current_period_end: string | null; cancel_at_period_end: boolean } | null;
+          projects: { id: string; name: string }[];
+        };
+        const status = org.subscriptions?.status ?? "none";
+        const paid = hasPaidAccess(status);
+        return (
+          <section key={org.id} className="border rounded p-4 space-y-3">
+            <div className="flex justify-between items-center gap-4">
+              <h2 className="text-lg font-semibold">
+                {org.name} <span className="text-sm text-gray-500">({m.role})</span>
+              </h2>
+              <span className="text-sm">
+                Plan: {paid ? "Pro" : "Free"} · {status}
+                {org.subscriptions?.cancel_at_period_end && " · cancels at period end"}
+              </span>
+            </div>
+            {m.role === "owner" && (
+              <div className="flex gap-2">
+                {!paid && <BillingButton orgId={org.id} action="checkout" label="Upgrade to Pro" />}
+                {org.subscriptions && status !== "none" && <BillingButton orgId={org.id} action="portal" label="Manage billing" />}
+              </div>
+            )}
+            <ul className="list-disc ml-6">
+              {org.projects.map((p) => (
+                <li key={p.id}>{p.name}</li>
+              ))}
+            </ul>
+            <form action={addProject} className="flex gap-2">
+              <input type="hidden" name="orgId" value={org.id} />
+              <input name="name" required className="border rounded px-3 py-1 flex-1" placeholder="Project name" />
+              <button className="border rounded px-3 py-1">Add</button>
+            </form>
+            {!paid && <p className="text-xs text-gray-500">Free plan: up to {FREE_PROJECT_LIMIT} projects.</p>}
+          </section>
+        );
+      })}
+    </main>
   );
 }
